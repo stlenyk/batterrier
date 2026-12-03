@@ -3,7 +3,7 @@
 mod linux_service;
 
 use anyhow::{Context, Error, Ok, Result};
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use regex::Regex;
 
@@ -36,6 +36,82 @@ impl std::fmt::Display for Percent {
     }
 }
 
+/// Group the digits of an integer value with `separator`, e.g. `10000` -> `10,000`.
+/// Non-numeric values are returned unchanged.
+fn group_digits(value: &str, separator: &str) -> String {
+    if separator.is_empty() {
+        return value.to_owned();
+    }
+
+    let (sign, digits) = match value.strip_prefix('-') {
+        Some(digits) => ("-", digits),
+        None => ("", value),
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return value.to_owned();
+    }
+
+    let mut grouped = String::with_capacity(value.len() + separator.len() * (digits.len() / 3));
+    grouped.push_str(sign);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            grouped.push_str(separator);
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum InfoMode {
+    /// Print raw values
+    #[default]
+    Plain,
+    /// Group digits with commas
+    Comma,
+    /// Print values with human-readable units
+    Human,
+}
+
+impl InfoMode {
+    fn format_value(self, file: &str, value: &str) -> String {
+        match self {
+            Self::Plain => value.to_owned(),
+            Self::Comma => group_digits(value, ","),
+            Self::Human => human_value(file, value),
+        }
+    }
+}
+
+fn human_value(file: &str, value: &str) -> String {
+    let (unit, divisor) = match file {
+        "alarm" | "energy_full" | "energy_full_design" | "energy_now" => ("Wh", 1_000_000.0),
+        "power_now" => ("W", 1_000_000.0),
+        "voltage_min_design" | "voltage_now" => ("V", 1_000_000.0),
+        "capacity" | "charge_control_end_threshold" => ("%", 1.0),
+        "cycle_count" => ("cycles", 1.0),
+        _ => return value.to_owned(),
+    };
+
+    let Some(number) = value.parse::<f64>().ok() else {
+        return value.to_owned();
+    };
+    let number = format_decimal(number / divisor);
+
+    if unit == "%" {
+        format!("{number}%")
+    } else {
+        format!("{number} {unit}")
+    }
+}
+
+fn format_decimal(number: f64) -> String {
+    format!("{number:.2}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned()
+}
+
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
 struct Cli {
@@ -58,7 +134,11 @@ enum Command {
     /// Restore 100% battery limit and remove systemd service
     Clean,
     /// Print battery info
-    Info,
+    Info {
+        /// Output mode
+        #[arg(short, long, value_enum, default_value_t = InfoMode::Plain)]
+        mode: InfoMode,
+    },
     /// Generate shell completions
     #[command(long_about = "Generate shell completions
         Example:
@@ -212,26 +292,30 @@ impl BatteryLimiter {
         Ok(())
     }
 
-    fn info(&self) {
+    fn info(&self, mode: InfoMode) {
         const INFO_FILES: [&str; 18] = [
-            "alarm",
+            // Identity
+            "manufacturer",
+            "model_name",
+            "serial_number",
+            "technology",
+            "type",
+            // Current state
+            "present",
+            "status",
             "capacity",
             "capacity_level",
             "charge_control_end_threshold",
-            "cycle_count",
+            // Energy, power and voltage
+            "energy_now",
             "energy_full",
             "energy_full_design",
-            "energy_now",
-            "manufacturer",
-            "model_name",
             "power_now",
-            "present",
-            "serial_number",
-            "status",
-            "technology",
-            "type",
-            "voltage_min_design",
             "voltage_now",
+            "voltage_min_design",
+            // Health
+            "cycle_count",
+            "alarm",
         ];
 
         let info = INFO_FILES
@@ -245,7 +329,10 @@ impl BatteryLimiter {
         let pad_size = info.iter().map(|(file, _)| file.len()).max().unwrap_or(0);
         let info_string = info
             .iter()
-            .map(|(file, value)| format!("{file:<pad_size$} {value}"))
+            .map(|(file, value)| {
+                let value = mode.format_value(file, value);
+                format!("{file:<pad_size$} {value}")
+            })
             .collect::<Vec<_>>()
             .join("\n");
         let info_string = format!("Path: {}\n{info_string}", self.bat_path.display());
@@ -267,7 +354,7 @@ fn main() -> Result<()> {
         Command::Clean => {
             BatteryLimiter::new()?.clean()?;
         }
-        Command::Info => BatteryLimiter::new()?.info(),
+        Command::Info { mode } => BatteryLimiter::new()?.info(mode),
         Command::Completions { shell } => {
             clap_complete::generate(
                 shell,
@@ -290,5 +377,57 @@ mod tests {
         let service: Result<LinuxService, _> =
             serde_ini::from_str(include_str!("../battery-charge-threshold.service"));
         assert!(service.is_ok());
+    }
+
+    #[test]
+    fn groups_digits() {
+        assert_eq!(crate::group_digits("0", ","), "0");
+        assert_eq!(crate::group_digits("100", ","), "100");
+        assert_eq!(crate::group_digits("1000", ","), "1,000");
+        assert_eq!(crate::group_digits("10000", ","), "10,000");
+        assert_eq!(crate::group_digits("95320000", ","), "95,320,000");
+        assert_eq!(crate::group_digits("-1000000", "."), "-1.000.000");
+        assert_eq!(crate::group_digits("10000", ""), "10000");
+        assert_eq!(crate::group_digits("Charging", ","), "Charging");
+        assert_eq!(crate::group_digits("5B10W13958", ","), "5B10W13958");
+    }
+
+    #[test]
+    fn formats_info_modes() {
+        use crate::InfoMode;
+
+        assert_eq!(
+            InfoMode::Plain.format_value("energy_full", "95320000"),
+            "95320000"
+        );
+        assert_eq!(
+            InfoMode::Comma.format_value("energy_full", "95320000"),
+            "95,320,000"
+        );
+        assert_eq!(
+            InfoMode::Human.format_value("energy_full", "95320000"),
+            "95.32 Wh"
+        );
+        assert_eq!(
+            InfoMode::Human.format_value("energy_now", "35000000"),
+            "35 Wh"
+        );
+        assert_eq!(
+            InfoMode::Human.format_value("power_now", "69292000"),
+            "69.29 W"
+        );
+        assert_eq!(
+            InfoMode::Human.format_value("voltage_now", "12114000"),
+            "12.11 V"
+        );
+        assert_eq!(InfoMode::Human.format_value("capacity", "37"), "37%");
+        assert_eq!(
+            InfoMode::Human.format_value("cycle_count", "395"),
+            "395 cycles"
+        );
+        assert_eq!(
+            InfoMode::Human.format_value("status", "Charging"),
+            "Charging"
+        );
     }
 }
