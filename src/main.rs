@@ -23,7 +23,7 @@ impl std::str::FromStr for Percent {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         const ERR_MSG: &str = "Percent must be a number between 0 and 100";
-        let value = s.parse().map_err(|_e| ERR_MSG)?;
+        let value = s.parse().map_err(|_| ERR_MSG)?;
         if value > 100 {
             return std::result::Result::Err(ERR_MSG.to_owned());
         }
@@ -62,6 +62,102 @@ fn group_digits(value: &str, separator: &str) -> String {
     grouped
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InfoField {
+    Manufacturer,
+    ModelName,
+    SerialNumber,
+    Technology,
+    Type,
+    Present,
+    Status,
+    Capacity,
+    CapacityLevel,
+    ChargeControlEndThreshold,
+    EnergyNow,
+    EnergyFull,
+    EnergyFullDesign,
+    PowerNow,
+    VoltageNow,
+    VoltageMinDesign,
+    CycleCount,
+    Alarm,
+}
+
+impl InfoField {
+    const ALL: [Self; 18] = [
+        // Identity
+        Self::Manufacturer,
+        Self::ModelName,
+        Self::SerialNumber,
+        Self::Technology,
+        Self::Type,
+        // Current state
+        Self::Present,
+        Self::Status,
+        Self::Capacity,
+        Self::CapacityLevel,
+        Self::ChargeControlEndThreshold,
+        // Energy, power and voltage
+        Self::EnergyNow,
+        Self::EnergyFull,
+        Self::EnergyFullDesign,
+        Self::PowerNow,
+        Self::VoltageNow,
+        Self::VoltageMinDesign,
+        // Health
+        Self::CycleCount,
+        Self::Alarm,
+    ];
+
+    const fn file_name(self) -> &'static str {
+        match self {
+            Self::Manufacturer => "manufacturer",
+            Self::ModelName => "model_name",
+            Self::SerialNumber => "serial_number",
+            Self::Technology => "technology",
+            Self::Type => "type",
+            Self::Present => "present",
+            Self::Status => "status",
+            Self::Capacity => "capacity",
+            Self::CapacityLevel => "capacity_level",
+            Self::ChargeControlEndThreshold => "charge_control_end_threshold",
+            Self::EnergyNow => "energy_now",
+            Self::EnergyFull => "energy_full",
+            Self::EnergyFullDesign => "energy_full_design",
+            Self::PowerNow => "power_now",
+            Self::VoltageNow => "voltage_now",
+            Self::VoltageMinDesign => "voltage_min_design",
+            Self::CycleCount => "cycle_count",
+            Self::Alarm => "alarm",
+        }
+    }
+
+    fn human_value(self, value: &str) -> String {
+        let (unit, divisor) = match self {
+            Self::Alarm | Self::EnergyFull | Self::EnergyFullDesign | Self::EnergyNow => {
+                ("Wh", 1_000_000.0)
+            }
+            Self::PowerNow => ("W", 1_000_000.0),
+            Self::VoltageMinDesign | Self::VoltageNow => ("V", 1_000_000.0),
+            Self::Capacity | Self::ChargeControlEndThreshold => ("%", 1.0),
+            Self::CycleCount => ("cycles", 1.0),
+            _ => return value.to_owned(),
+        };
+
+        let Some(number) = value.parse::<f64>().ok() else {
+            return value.to_owned();
+        };
+        let number = format_decimal(number / divisor);
+
+        if unit == "%" {
+            format!("{number}%")
+        } else {
+            format!("{number} {unit}")
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 enum InfoMode {
     /// Print raw values
@@ -74,34 +170,12 @@ enum InfoMode {
 }
 
 impl InfoMode {
-    fn format_value(self, file: &str, value: &str) -> String {
+    fn format_value(self, field: InfoField, value: &str) -> String {
         match self {
             Self::Plain => value.to_owned(),
             Self::Comma => group_digits(value, ","),
-            Self::Human => human_value(file, value),
+            Self::Human => field.human_value(value),
         }
-    }
-}
-
-fn human_value(file: &str, value: &str) -> String {
-    let (unit, divisor) = match file {
-        "alarm" | "energy_full" | "energy_full_design" | "energy_now" => ("Wh", 1_000_000.0),
-        "power_now" => ("W", 1_000_000.0),
-        "voltage_min_design" | "voltage_now" => ("V", 1_000_000.0),
-        "capacity" | "charge_control_end_threshold" => ("%", 1.0),
-        "cycle_count" => ("cycles", 1.0),
-        _ => return value.to_owned(),
-    };
-
-    let Some(number) = value.parse::<f64>().ok() else {
-        return value.to_owned();
-    };
-    let number = format_decimal(number / divisor);
-
-    if unit == "%" {
-        format!("{number}%")
-    } else {
-        format!("{number} {unit}")
     }
 }
 
@@ -293,44 +367,21 @@ impl BatteryLimiter {
     }
 
     fn info(&self, mode: InfoMode) {
-        const INFO_FILES: [&str; 18] = [
-            // Identity
-            "manufacturer",
-            "model_name",
-            "serial_number",
-            "technology",
-            "type",
-            // Current state
-            "present",
-            "status",
-            "capacity",
-            "capacity_level",
-            "charge_control_end_threshold",
-            // Energy, power and voltage
-            "energy_now",
-            "energy_full",
-            "energy_full_design",
-            "power_now",
-            "voltage_now",
-            "voltage_min_design",
-            // Health
-            "cycle_count",
-            "alarm",
-        ];
-
-        let info = INFO_FILES
+        let pad_size = InfoField::ALL
             .iter()
-            .filter_map(|file| {
-                fs::read_to_string(self.bat_path.join(file))
+            .map(|field| field.file_name().len())
+            .max()
+            .unwrap_or(0);
+        let info_string = InfoField::ALL
+            .into_iter()
+            .filter_map(|field| {
+                fs::read_to_string(self.bat_path.join(field.file_name()))
                     .ok()
-                    .map(|value| (file, value.trim().to_owned()))
+                    .map(|value| (field, value.trim().to_owned()))
             })
-            .collect::<Vec<_>>();
-        let pad_size = info.iter().map(|(file, _)| file.len()).max().unwrap_or(0);
-        let info_string = info
-            .iter()
-            .map(|(file, value)| {
-                let value = mode.format_value(file, value);
+            .map(|(field, value)| {
+                let value = mode.format_value(field, &value);
+                let file = field.file_name();
                 format!("{file:<pad_size$} {value}")
             })
             .collect::<Vec<_>>()
@@ -394,40 +445,59 @@ mod tests {
 
     #[test]
     fn formats_info_modes() {
-        use crate::InfoMode;
+        use crate::{InfoField, InfoMode};
 
         assert_eq!(
-            InfoMode::Plain.format_value("energy_full", "95320000"),
+            InfoMode::Plain.format_value(InfoField::EnergyFull, "95320000"),
             "95320000"
         );
         assert_eq!(
-            InfoMode::Comma.format_value("energy_full", "95320000"),
+            InfoMode::Comma.format_value(InfoField::EnergyFull, "95320000"),
             "95,320,000"
         );
         assert_eq!(
-            InfoMode::Human.format_value("energy_full", "95320000"),
+            InfoMode::Human.format_value(InfoField::EnergyFull, "95320000"),
             "95.32 Wh"
         );
         assert_eq!(
-            InfoMode::Human.format_value("energy_now", "35000000"),
+            InfoMode::Human.format_value(InfoField::EnergyNow, "35000000"),
             "35 Wh"
         );
         assert_eq!(
-            InfoMode::Human.format_value("power_now", "69292000"),
+            InfoMode::Human.format_value(InfoField::PowerNow, "69292000"),
             "69.29 W"
         );
         assert_eq!(
-            InfoMode::Human.format_value("voltage_now", "12114000"),
+            InfoMode::Human.format_value(InfoField::VoltageNow, "12114000"),
             "12.11 V"
         );
-        assert_eq!(InfoMode::Human.format_value("capacity", "37"), "37%");
         assert_eq!(
-            InfoMode::Human.format_value("cycle_count", "395"),
+            InfoMode::Human.format_value(InfoField::Capacity, "37"),
+            "37%"
+        );
+        assert_eq!(
+            InfoMode::Human.format_value(InfoField::CycleCount, "395"),
             "395 cycles"
         );
         assert_eq!(
-            InfoMode::Human.format_value("status", "Charging"),
+            InfoMode::Human.format_value(InfoField::Status, "Charging"),
             "Charging"
         );
+    }
+
+    #[test]
+    fn info_field_names() {
+        use crate::InfoField;
+
+        assert_eq!(
+            InfoField::VoltageMinDesign.file_name(),
+            "voltage_min_design"
+        );
+        assert_eq!(
+            InfoField::ChargeControlEndThreshold.file_name(),
+            "charge_control_end_threshold"
+        );
+        assert_eq!(InfoField::ALL[0], InfoField::Manufacturer);
+        assert_eq!(InfoField::ALL.last(), Some(&InfoField::Alarm));
     }
 }
