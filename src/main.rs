@@ -4,12 +4,12 @@ mod linux_service;
 
 use anyhow::{Context, Error, Ok, Result};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
-use clap_complete::Shell;
+use clap_complete::{CompleteEnv, Shell, env::Shells};
 use regex::Regex;
 
 use std::{
     ffi::OsStr,
-    fs, io,
+    fs,
     path::{Path, PathBuf},
     process::{self, Stdio},
 };
@@ -62,7 +62,8 @@ fn group_digits(value: &str, separator: &str) -> String {
     grouped
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
 enum InfoField {
     Manufacturer,
     ModelName,
@@ -212,6 +213,15 @@ enum Command {
         /// Output mode
         #[arg(short, long, value_enum, default_value_t = InfoMode::Plain)]
         mode: InfoMode,
+        /// Print only selected fields, in the given order (comma-separated)
+        #[arg(
+            short,
+            long,
+            value_delimiter = ',',
+            num_args = 1..,
+            value_name = "FIELD,..."
+        )]
+        fields: Option<Vec<InfoField>>,
     },
     /// Generate shell completions
     #[command(long_about = "Generate shell completions
@@ -366,13 +376,16 @@ impl BatteryLimiter {
         Ok(())
     }
 
-    fn info(&self, mode: InfoMode) {
-        let pad_size = InfoField::ALL
+    fn info(&self, mode: InfoMode, selected_fields: Option<Vec<InfoField>>) {
+        let is_filtered = selected_fields.is_some();
+        let fields = selected_fields.unwrap_or_else(|| InfoField::ALL.to_vec());
+
+        let pad_size = fields
             .iter()
             .map(|field| field.file_name().len())
             .max()
             .unwrap_or(0);
-        let info_string = InfoField::ALL
+        let info_string = fields
             .into_iter()
             .filter_map(|field| {
                 fs::read_to_string(self.bat_path.join(field.file_name()))
@@ -386,13 +399,37 @@ impl BatteryLimiter {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let info_string = format!("Path: {}\n{info_string}", self.bat_path.display());
 
-        println!("{info_string}");
+        if is_filtered {
+            if !info_string.is_empty() {
+                println!("{info_string}");
+            }
+        } else {
+            let info_string = format!("Path: {}\n{info_string}", self.bat_path.display());
+            println!("{info_string}");
+        }
     }
 }
 
+fn generate_completions(shell: Shell) -> Result<String> {
+    let shells = Shells::builtins();
+    let completer = shells
+        .completer(&shell.to_string().to_lowercase())
+        .expect("all clap_complete shells are supported");
+    let mut buf = Vec::new();
+    completer.write_registration(
+        "COMPLETE",
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_NAME"),
+        &mut buf,
+    )?;
+    Ok(String::from_utf8(buf)?)
+}
+
 fn main() -> Result<()> {
+    CompleteEnv::with_factory(Cli::command).complete();
+
     let args = Cli::parse();
 
     match args.command {
@@ -405,14 +442,9 @@ fn main() -> Result<()> {
         Command::Clean => {
             BatteryLimiter::new()?.clean()?;
         }
-        Command::Info { mode } => BatteryLimiter::new()?.info(mode),
+        Command::Info { mode, fields } => BatteryLimiter::new()?.info(mode, fields),
         Command::Completions { shell } => {
-            clap_complete::generate(
-                shell,
-                &mut Cli::command(),
-                env!("CARGO_PKG_NAME"),
-                &mut io::stdout(),
-            );
+            print!("{}", generate_completions(shell)?);
         }
     }
 
@@ -422,6 +454,17 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use crate::linux_service::LinuxService;
+    use clap::ValueEnum;
+
+    #[test]
+    fn info_field_names_match_completion_values() {
+        for field in crate::InfoField::ALL {
+            assert_eq!(
+                field.to_possible_value().unwrap().get_name(),
+                field.file_name()
+            );
+        }
+    }
 
     #[test]
     fn service() {
@@ -441,6 +484,67 @@ mod tests {
         assert_eq!(crate::group_digits("10000", ""), "10000");
         assert_eq!(crate::group_digits("Charging", ","), "Charging");
         assert_eq!(crate::group_digits("5B10W13958", ","), "5B10W13958");
+    }
+
+    #[test]
+    fn dynamic_completion_handles_comma_separated_fields() {
+        use crate::Cli;
+        use clap::CommandFactory;
+        use clap_complete::engine::complete;
+
+        for (flag, expected) in [
+            ("--fields=manufacturer,al", "--fields=manufacturer,alarm"),
+            ("-f=type,pres", "-f=type,present"),
+        ] {
+            let candidates = complete(
+                &mut Cli::command(),
+                vec!["batterrier".into(), "info".into(), flag.into()],
+                2,
+                None,
+            )
+            .unwrap();
+            let values = candidates
+                .iter()
+                .map(|c| c.get_value().to_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(values, vec![expected], "failed for {flag}");
+        }
+    }
+
+    #[test]
+    fn generates_dynamic_completion_registration() {
+        use crate::generate_completions;
+        use clap_complete::Shell;
+
+        for shell in [
+            Shell::Bash,
+            Shell::Elvish,
+            Shell::Fish,
+            Shell::PowerShell,
+            Shell::Zsh,
+        ] {
+            let script = generate_completions(shell).unwrap();
+            assert!(script.contains("COMPLETE"), "missing for {shell}");
+        }
+    }
+
+    #[test]
+    fn parses_info_fields_in_order() {
+        use crate::{Cli, Command, InfoField};
+        use clap::Parser;
+
+        let cli =
+            Cli::try_parse_from(["batterrier", "info", "--fields=type,present,power_now"]).unwrap();
+
+        let Command::Info { fields, .. } = cli.command else {
+            panic!("expected info command");
+        };
+        assert_eq!(
+            fields.unwrap(),
+            vec![InfoField::Type, InfoField::Present, InfoField::PowerNow]
+        );
+        assert!(Cli::try_parse_from(["batterrier", "info", "--query=type"]).is_err());
+        assert!(Cli::try_parse_from(["batterrier", "info", "--fields=unknown"]).is_err());
     }
 
     #[test]
