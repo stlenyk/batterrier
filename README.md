@@ -27,7 +27,6 @@ Commands:
   get          Print current battery charge limit
   clean        Restore 100% battery limit and remove systemd service
   info         Print battery info
-  completions  Generate shell completions
   help         Print this message or the help of the given subcommand(s)
 
 Options:
@@ -63,4 +62,16 @@ Creating systemd service
 $ batterrier get
 current: 🔋80
 persisted: 🔋60
+```
+
+### Shell completions
+
+Print shell tab completions script with `COMPLETE=$SHELL batterrier` and source it at shell startup, e.g.:
+
+```sh
+# zsh (~/.zshrc)
+source <(COMPLETE=zsh batterrier)
+
+# bash (~/.bashrc)
+source <(COMPLETE=bash batterrier)
 ```

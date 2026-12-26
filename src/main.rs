@@ -4,7 +4,7 @@ mod linux_service;
 
 use anyhow::{Context, Error, Ok, Result};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
-use clap_complete::{CompleteEnv, Shell, env::Shells};
+use clap_complete::CompleteEnv;
 use regex::Regex;
 
 use std::{
@@ -188,7 +188,13 @@ fn format_decimal(number: f64) -> String {
 }
 
 #[derive(Parser)]
-#[command(author, version, about, long_about = None)]
+#[command(
+    author,
+    version,
+    about,
+    long_about = None,
+    after_long_help = "Shell completions (source on shell startup):\n  COMPLETE=$SHELL batterrier\n  e.g.: COMPLETE=zsh batterrier"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -223,12 +229,6 @@ enum Command {
         )]
         fields: Option<Vec<InfoField>>,
     },
-    /// Generate shell completions
-    #[command(long_about = "Generate shell completions
-        Example:
-        $ batterrier completions zsh > _batterrier
-        $ sudo mv _batterrier /usr/local/share/zsh/site-functions")]
-    Completions { shell: Shell },
 }
 
 struct BatteryLimiter {
@@ -411,22 +411,6 @@ impl BatteryLimiter {
     }
 }
 
-fn generate_completions(shell: Shell) -> Result<String> {
-    let shells = Shells::builtins();
-    let completer = shells
-        .completer(&shell.to_string().to_lowercase())
-        .expect("all clap_complete shells are supported");
-    let mut buf = Vec::new();
-    completer.write_registration(
-        "COMPLETE",
-        env!("CARGO_PKG_NAME"),
-        env!("CARGO_PKG_NAME"),
-        env!("CARGO_PKG_NAME"),
-        &mut buf,
-    )?;
-    Ok(String::from_utf8(buf)?)
-}
-
 fn main() -> Result<()> {
     CompleteEnv::with_factory(Cli::command).complete();
 
@@ -443,9 +427,6 @@ fn main() -> Result<()> {
             BatteryLimiter::new()?.clean()?;
         }
         Command::Info { mode, fields } => BatteryLimiter::new()?.info(mode, fields),
-        Command::Completions { shell } => {
-            print!("{}", generate_completions(shell)?);
-        }
     }
 
     Ok(())
@@ -508,23 +489,6 @@ mod tests {
                 .map(|c| c.get_value().to_str().unwrap())
                 .collect::<Vec<_>>();
             assert_eq!(values, vec![expected], "failed for {flag}");
-        }
-    }
-
-    #[test]
-    fn generates_dynamic_completion_registration() {
-        use crate::generate_completions;
-        use clap_complete::Shell;
-
-        for shell in [
-            Shell::Bash,
-            Shell::Elvish,
-            Shell::Fish,
-            Shell::PowerShell,
-            Shell::Zsh,
-        ] {
-            let script = generate_completions(shell).unwrap();
-            assert!(script.contains("COMPLETE"), "missing for {shell}");
         }
     }
 

@@ -9,7 +9,7 @@ edition = "2024"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 # `unstable-dynamic`: tab completion after `value_delimiter` (e.g. `--fields=type,po<TAB>`).
-clap_complete = {version = "4", features = ["unstable-dynamic"] }
+clap_complete = { version = "4", features = ["unstable-dynamic"] }
 const_format = "0.2"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
